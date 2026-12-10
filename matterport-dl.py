@@ -955,6 +955,35 @@ async def downloadMainAssets(pageid, accessurl):
     # now: getShowcaseSweeps then need to iterate the locatiosn and get the uuid data.model.locations[0].pano.sweepUuid  this would resolve many of the 404s we will get by just bruteforcing  each location has its only max res (2k 4k etc)
     await downloadSweeps(accessurl, sweepUUIDs)  # sweeps are generally the biggest thing minus a few modles that have massive 3d detail items
     os.chdir(THIS_MODEL_ROOT_DIR)
+    await downloadSkyboxTiles()
+
+
+@dataclass
+class SkyboxTiles:
+    """A skybox's tiles as the embedded model data describes them: tileUrlTemplate has <face> <x> <y> placeholders and its own access key, tileCount is the tiles per side."""
+
+    urlTemplate: str
+    tileCount: int
+    available: bool  # status "locked" skyboxes (generally 4k) may not be fetchable
+
+
+SKYBOX_TILES: list[SkyboxTiles] = []  # filled by AdvancedAssetDownload from the embedded model data
+
+
+async def downloadSkyboxTiles():
+    """Download the pano tiles of every skybox in the embedded model data, overlay layers included.
+
+    downloadSweeps only covers the main layer (assets/~/tiles/<sweep>/...). Models with an overlay layer (e.g. a furnished/defurnished view) also stream assets/overlay/<layer>/~/tiles/<sweep>/... for the sweeps in that layer, and the showcase waits on those tiles to move to such a sweep. Main layer tiles downloadSweeps already got are skipped as existing.
+    """
+    toDownload: list[AsyncDownloadItem] = []
+    for skybox in SKYBOX_TILES:
+        for face in range(6):
+            for x in range(skybox.tileCount):
+                for y in range(skybox.tileCount):
+                    url = skybox.urlTemplate.replace("<face>", f"{face}").replace("<x>", f"{x}").replace("<y>", f"{y}")
+                    toDownload.append(AsyncDownloadItem("MODEL_SKYBOX_TILES", skybox.available, url, urlparse(url).path[1:], key_type=AccessKeyType.LeaveKeyAlone))
+    if toDownload:
+        await AsyncArrayDownload(toDownload)
 
 
 # Patch showcase.js to fix expiration issue
@@ -1296,6 +1325,7 @@ async def AdvancedAssetDownload(base_page_text: str):
         # now: getsweeps graph data: data.model.locations
         resolutionDetectionWarning = ""
         do4K = len(base_node["locations"]) == 0  # by default only do 4k if we have no locations data to check
+        SKYBOX_TILES.clear()
         for location in base_node["locations"]:
             if "4k" in location["pano"]["resolutions"]:
                 do4K = True
@@ -1316,6 +1346,8 @@ async def AdvancedAssetDownload(base_page_text: str):
                         toDownload.append(AsyncDownloadItem("ADV_SKYBOX", False, skyboxUrlTemplate, urlparse(skyboxUrlTemplate).path[1:], key_type=AccessKeyType.LeaveKeyAlone))
                 except:
                     pass
+                if skybox.get("tileUrlTemplate") and skybox.get("tileCount") and (skybox["resolution"] != "4k" or do4K):
+                    SKYBOX_TILES.append(SkyboxTiles(skybox["tileUrlTemplate"], int(skybox["tileCount"]), skybox["status"] != "locked"))
         SWEEP_DO_4K = do4K
         if resolutionDetectionWarning:
             consoleDebugLog(resolutionDetectionWarning)
