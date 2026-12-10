@@ -17,6 +17,7 @@ import threading
 import urllib.request
 from urllib.parse import urlparse
 import pathlib
+import posixpath
 import re
 import os
 import hashlib
@@ -32,7 +33,8 @@ from functools import partial
 from tqdm import tqdm as std_tqdm
 
 tqdm = partial(std_tqdm, smoothing=0.1)
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+import socket
 import decimal
 import signal
 
@@ -275,6 +277,22 @@ async def downloadFileAndGetText(type, shouldExist, url, file, post_data=None, i
             return await f.read()
 
 
+def localFileName(file: str) -> str:
+    """The path downloadFile stores a download for `file` at."""
+    if not CLA.getCommandLineArg(CommandLineArg.TILDE):
+        file = file.replace("~", "_")
+    return file.split("?")[0]
+
+
+def readDownloadedText(file: str) -> str | None:
+    """The text of a file downloadFile stored, or None if it was not downloaded (e.g. the server refused it)."""
+    path = localFileName(file)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="UTF-8") as f:
+        return f.read()
+
+
 # Add type parameter, shortResourcePath, shouldExist
 async def downloadFile(type, shouldExist, url, file, post_data=None, always_download=False, key_type: AccessKeyType = AccessKeyType.PrimaryKey):
     global MAX_TASKS_SEMAPHORE, OUR_SESSION
@@ -286,13 +304,9 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
                 key = KeyHandler.GetAccessKey(key_type)
             url = KeyHandler.SetAccessKeyForUrl(url, key)
 
-        if not CLA.getCommandLineArg(CommandLineArg.TILDE):
-            file = file.replace("~", "_")
-
+        file = localFileName(file)
         if "/" in file:
             makeDirs(os.path.dirname(file))
-        if "?" in file:
-            file = file.split("?")[0]
 
         if not CLA.getCommandLineArg(CommandLineArg.DOWNLOAD) or (os.path.exists(file) and not always_download):  # skip already downloaded files except always download ones which are genreally ones that may contain keys?
             logUrlDownloadSkipped(type, file, url, "")
@@ -505,8 +519,8 @@ async def downloadAssets(base, base_page_text):
     for asset in assets:
         typeDict[asset] = "STATIC_ASSET"
 
-    showcase_runtime_filename: str = None
-    react_vendor_filename: str = None
+    showcase_runtime_filename: str | None = None
+    page_js_files: list[str] = []
 
     if CLA.getCommandLineArg(CommandLineArg.DEBUG):
         DebugSaveFile("js_found.txt", "\n".join(base_page_js_loads))
@@ -520,6 +534,7 @@ async def downloadAssets(base, base_page_text):
         if file in assets:
             continue
         typeDict[file] = "HTML_DISCOVERED_JS"
+        page_js_files.append(file)
         if "showcase" in js:
             if "runtime" in js:
                 showcase_runtime_filename = file
@@ -528,20 +543,117 @@ async def downloadAssets(base, base_page_text):
                 assets.append(file)
 
         else:
-            if "vendors-react" in js:
-                react_vendor_filename = file
             assets.append(file)
 
     if showcase_runtime_filename is None:
         raise Exception("In all js files found on the page could not find any that have showcase and runtime in the filename for the showcase runtime js file")
-    if react_vendor_filename is None:
-        raise Exception("In all js files found on the page could not find any that have vendors-react in the filename for the react vendor js file")
-    await downloadFile("STATIC_ASSET", True, "https://matterport.com/nextjs-assets/images/favicon.ico", "favicon.ico")  # mainly to avoid the 404, always matterport.com
     showcase_cont = await downloadFileAndGetText(typeDict[showcase_runtime_filename], True, base + showcase_runtime_filename, showcase_runtime_filename, always_download=CLA.getCommandLineArg(CommandLineArg.REFRESH_KEY_FILES))
+    chunkMap = parseShowcaseRuntime(showcase_cont)
 
-    # lets try to extract the js files it might be loading and make sure we know them, the code has things like .e(858)  ot load which are the numbers we care about
-    # js_extracted = re.findall(r"\.e\(([0-9]{2,3})\)", showcase_cont)
-    # here is how the JS is prettied up (aka with spaces).  First are JS files with specific names, second are the js files to key, and finally are the css files.   The js files with specific names you still need the key for just instead of [number].[key].js it is [name].[key].js
+    for chunkId in sorted(chunkMap.listedJsIds()):
+        file = chunkMap.jsFile(chunkId)
+        typeDict[file] = "SHOWCASE_DISCOVERED_JS"
+        assets.append(file)
+
+    for chunkId in sorted(chunkMap.cssIds):
+        file = chunkMap.cssFile(chunkId)
+        typeDict[file] = "SHOWCASE_DISCOVERED_CSS"
+        assets.append(file)
+
+    for image in image_files:
+        if not image.endswith(".jpg") and not image.endswith(".svg"):
+            image = image + ".png"
+        file = "images/" + image
+        typeDict[file] = "STATIC_IMAGE"
+        assets.append(file)
+
+    for f in font_files:
+        for file in ["fonts/" + f + ".woff", "fonts/" + f + ".woff2"]:
+            typeDict[file] = "STATIC_FONT"
+            assets.append(file)
+    for lc in language_codes:
+        file = "locale/messages/strings_" + lc + ".json"
+        typeDict[file] = "STATIC_LOCAL_STRINGS"
+        assets.append(file)
+
+    toDownload: list[AsyncDownloadItem] = []
+    for asset in assets:
+        local_file = asset
+        type = typeDict[asset]
+        if local_file.endswith("/"):
+            local_file = local_file + "index.html"
+        shouldExist = True
+        toDownload.append(AsyncDownloadItem(type, shouldExist, f"{base}{asset}", local_file))
+    # tab icons, mainly to avoid the 404s: the ones the page links to (relative to the showcase base) and /favicon.ico that browsers fall back to
+    for icon in pageIconLinks(base_page_text):
+        toDownload.append(AsyncDownloadItem("STATIC_ASSET", False, f"{base}{icon}", icon))
+    toDownload.append(AsyncDownloadItem("STATIC_ASSET", False, f"https://my.{BASE_MATTERPORT_DOMAIN}/favicon.ico", "favicon.ico"))
+    await AsyncArrayDownload(toDownload)
+    toDownload.clear()
+
+    js_files = list(dict.fromkeys([showcase_runtime_filename] + page_js_files + [asset for asset in assets if asset.endswith(".js")]))
+    js_files = await downloadReferencedChunks(base, chunkMap, js_files)
+    await downloadReferencedStaticFiles(base, js_files, [asset for asset in assets if asset.endswith(".css")], set(assets))
+    patchReactSrcReset(js_files)
+
+
+def pageIconLinks(base_page_text: str) -> list[str]:
+    """The relative hrefs of the page's <link rel="icon"> tags."""
+    icons: list[str] = []
+    for tag in re.findall(r"<link\b[^>]*>", base_page_text, flags=re.IGNORECASE):
+        rel = re.search(r"""\brel=["']([^"']*)["']""", tag, flags=re.IGNORECASE)
+        href = re.search(r"""\bhref=["']([^"']+)["']""", tag, flags=re.IGNORECASE)
+        if rel and href and "icon" in rel.group(1).lower().split() and "://" not in href.group(1):
+            icons.append(href.group(1))
+    return icons
+
+
+@dataclass
+class ShowcaseChunkMap:
+    """Where the showcase's webpack runtime loads its lazy chunks from: js/<name>[.<hash>].js and css/<name>.css, <name> being the chunk's name if it has one, else its numeric id."""
+
+    jsNames: dict[int, str]
+    jsHashes: dict[int, str] | None  # older builds put a content hash in every js chunk filename; that map lists every chunk. None for builds without hashes.
+    cssNames: dict[int, str]
+    cssIds: set[int]  # the chunks that have a stylesheet
+
+    def jsFile(self, chunkId: int) -> str | None:
+        name = self.jsNames.get(chunkId, str(chunkId))
+        if self.jsHashes is None:
+            return f"js/{name}.js"
+        key = self.jsHashes.get(chunkId)
+        return None if key is None else f"js/{name}.{key}.js"
+
+    def cssFile(self, chunkId: int) -> str:
+        return f"css/{self.cssNames.get(chunkId, str(chunkId))}.css"  # css filenames never carried the hash
+
+    def listedJsIds(self) -> set[int]:
+        """The js chunk ids the runtime itself lists: every chunk for hashed builds, only the named ones otherwise."""
+        return set(self.jsHashes if self.jsHashes is not None else self.jsNames)
+
+
+def _intKeys(d: dict[str, str]) -> dict[int, str]:
+    return {int(k): v for k, v in d.items()}
+
+
+def parseShowcaseRuntime(showcase_cont: str) -> ShowcaseChunkMap:
+    # Builds since showcase 26.x dropped the per-chunk content hash, prettied up:
+    #   s.u = e => "js/" + ({239: "three-examples", 9114: "core", ...}[e] || e) + ".js",
+    #   s.miniCssF = e => "css/" + ({654: "packages-nova-ui", 9114: "core", ...}[e] || e) + ".css",
+    #   ... s.f.miniCss = (r, o) => { t[r] ? o.push(t[r]) : 0 !== t[r] && {654: 1, 2512: 1, ...}[r] && o.push(...
+    # The last map is the set of chunks that have a stylesheet.
+    jsNamed = re.search(r'"js/"\+\((\{[^{}]*\})\[[\w$]+\]\|\|[\w$]+\)\+"\.js"', showcase_cont)
+    cssNamed = re.search(r'"css/"\+\((\{[^{}]*\})\[[\w$]+\]\|\|[\w$]+\)\+"\.css"', showcase_cont)
+    cssExists = re.search(r"&&(\{[^{}]*\})\[[\w$]+\]&&", showcase_cont)
+    if jsNamed and cssNamed and cssExists:
+        return ShowcaseChunkMap(
+            jsNames=_intKeys(extractJSDict("showcase-runtime.js: namedJSFiles", jsNamed.group(1))),
+            jsHashes=None,
+            cssNames=_intKeys(extractJSDict("showcase-runtime.js: namedCSSFiles", cssNamed.group(1))),
+            cssIds=set(_intKeys(extractJSDict("showcase-runtime.js: CSSFileExists", cssExists.group(1)))),
+        )
+
+    # here is how the older hashed format JS is prettied up (aka with spaces).  First are JS files with specific names, second are the js files to key, and finally are the css files.   The js files with specific names you still need the key for just instead of [number].[key].js it is [name].[key].js
     # , d.u = e => "js/" + ({
     #     239: "three-examples",
     #     777: "split",
@@ -575,64 +687,114 @@ async def downloadAssets(base, base_page_text):
         re.X,
     )
     if match is None:
-        raise Exception("Unable to extract js files and css files from showcase runtime js file")
+        raise Exception("Unable to extract js files and css files from showcase runtime js file, neither the current nor the older hashed chunk filename format matched")
     groupDict = match.groupdict()
-    jsNamedDict = extractJSDict("showcase-runtime.js: namedJSFiles", groupDict["namedJSFiles"])
-    jsKeyDict = extractJSDict("showcase-runtime.js: JSFileToKey", groupDict["JSFileToKey"])
-    cssNamedDict = extractJSDict("showcase-runtime.js: namedCSSFiles", groupDict["namedCSSFiles"])
-    cssKeyDict = extractJSDict("showcase-runtime.js: CSSFileToKey", groupDict["CSSFileToKey"])
+    return ShowcaseChunkMap(
+        jsNames=_intKeys(extractJSDict("showcase-runtime.js: namedJSFiles", groupDict["namedJSFiles"])),
+        jsHashes=_intKeys(extractJSDict("showcase-runtime.js: JSFileToKey", groupDict["JSFileToKey"])),
+        cssNames=_intKeys(extractJSDict("showcase-runtime.js: namedCSSFiles", groupDict["namedCSSFiles"])),
+        cssIds=set(_intKeys(extractJSDict("showcase-runtime.js: CSSFileToKey", groupDict["CSSFileToKey"]))),
+    )
 
-    for number, key in jsKeyDict.items():
-        name = number
-        if name in jsNamedDict:
-            name = jsNamedDict[name]
-        file = f"js/{name}.{key}.js"
-        typeDict[file] = "SHOWCASE_DISCOVERED_JS"
-        assets.append(file)
 
-    for number, key in cssKeyDict.items():
-        name = number
-        if name in cssNamedDict:
-            name = cssNamedDict[name]
-        file = f"css/{name}.css"  # key is not used for css its just 1 always
-        typeDict[file] = "SHOWCASE_DISCOVERED_CSS"
-        assets.append(file)
+WEBPACK_CHUNK_LOAD_RE = re.compile(r"\.e\((\d+)\)")  # __webpack_require__.e(<chunkId>), minified to e.g. n.e(5455)
+WEBPACK_ASYNC_CONTEXT_RE = re.compile(r'"\./[^"\\\n]+":\[(\d+(?:,\d+)+)\]')  # webpack async context map entry for import(`./${x}`): "./showcase_de.yaml":[<moduleId>,<chunkId>,...]
+WEBPACK_CHUNK_DECLARATION_RE = re.compile(r"\.push\(\[\[([\d,]+)\]")  # a chunk file starts with (self.webpackChunkmp_webgl=...||[]).push([[<its chunk ids>],{...modules}])
 
-    for image in image_files:
-        if not image.endswith(".jpg") and not image.endswith(".svg"):
-            image = image + ".png"
-        file = "images/" + image
-        typeDict[file] = "STATIC_IMAGE"
-        assets.append(file)
 
-    for f in font_files:
-        for file in ["fonts/" + f + ".woff", "fonts/" + f + ".woff2"]:
-            typeDict[file] = "STATIC_FONT"
-            assets.append(file)
-    for lc in language_codes:
-        file = "locale/messages/strings_" + lc + ".json"
-        typeDict[file] = "STATIC_LOCAL_STRINGS"
-        assets.append(file)
+def webpackReferencedChunks(js: str) -> set[int]:
+    ids = {int(chunkId) for chunkId in WEBPACK_CHUNK_LOAD_RE.findall(js)}
+    for entry in WEBPACK_ASYNC_CONTEXT_RE.findall(js):
+        ids.update(int(chunkId) for chunkId in entry.split(",")[1:])  # first element is the module id
+    return ids
 
-    toDownload: list[AsyncDownloadItem] = []
-    for asset in assets:
-        local_file = asset
-        type = typeDict[asset]
-        if local_file.endswith("/"):
-            local_file = local_file + "index.html"
-        shouldExist = True
-        toDownload.append(AsyncDownloadItem(type, shouldExist, f"{base}{asset}", local_file))
-    await AsyncArrayDownload(toDownload)
-    if react_vendor_filename and os.path.exists(react_vendor_filename):
-        reactCont = ""
-        with open(react_vendor_filename, "r", encoding="UTF-8") as f:
-            reactCont = f.read()
 
-        reactCont = reactCont.replace("(t.src=s.src)", '(t.src=""+(t.src??s.src))')  # hacky but in certain conditions react will try to reset the source on something after it loads to re-trigger the load event but this breaks jsnetproxy.  This allows the same triggering but uses the existing source if it exists. https://github.com/facebook/react/blob/37906d4dfbe80d71f312f7347bb9ddb930484d28/packages/react-dom-bindings/src/client/ReactFiberConfigDOM.js#L744. Right now this seems to only happens on embedded attachments.
-        with open(getModifiedName(react_vendor_filename), "w", encoding="UTF-8") as f:
-            f.write(reactCont)
-    toDownload.clear()
+def webpackDeclaredChunks(js: str) -> set[int]:
+    match = WEBPACK_CHUNK_DECLARATION_RE.search(js)
+    return {int(chunkId) for chunkId in match.group(1).split(",")} if match else set()
 
+
+async def downloadReferencedChunks(base: str, chunkMap: ShowcaseChunkMap, js_files: list[str]) -> list[str]:
+    """Download every js chunk the showcase can lazy load, returning all the js files we have (the given ones included).
+
+    Builds without content hashes no longer list every chunk in the runtime, and libraries like react now live in numbered chunks rather than a named vendor file, so follow the chunk references in the js we have, transitively, until no new chunk turns up.
+    Chunks the page's own script tags already provide declare themselves, which keeps them from being fetched again under their id.
+    """
+    declared: set[int] = set()
+    requested = chunkMap.listedJsIds()
+    all_files = list(js_files)
+    to_scan = list(js_files)
+    while to_scan:
+        referenced: set[int] = set()
+        for file in to_scan:
+            js = readDownloadedText(file)
+            if js is None:
+                continue
+            declared |= webpackDeclaredChunks(js)
+            referenced |= webpackReferencedChunks(js)
+        new_files: list[str] = []
+        for chunkId in sorted(referenced - declared - requested):
+            requested.add(chunkId)
+            file = chunkMap.jsFile(chunkId)
+            if file is not None:
+                new_files.append(file)
+        if new_files:
+            consoleDebugLog(f"Downloading {len(new_files)} js chunks referenced by the showcase js")
+            await AsyncArrayDownload([AsyncDownloadItem("SHOWCASE_REFERENCED_JS", False, f"{base}{file}", file) for file in new_files])
+        all_files += new_files
+        to_scan = new_files
+    return all_files
+
+
+IMAGE_REFERENCE_RE = re.compile(r"""["'(]images/([\w.~-]+\.(?:png|svg|jpe?g|webp|gif))""")
+CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+?)["']?\s*\)""")
+
+
+def cssReferencedFiles(css_file: str, css: str) -> set[str]:
+    """The showcase-relative paths of the files a stylesheet's url()s point at (fonts, images), resolved against the stylesheet's own folder."""
+    files: set[str] = set()
+    for ref in CSS_URL_RE.findall(css):
+        ref = re.split(r"[?#]", ref, maxsplit=1)[0]
+        if not ref or ref.startswith(("data:", "/")) or "://" in ref:
+            continue
+        file = posixpath.normpath(posixpath.join(posixpath.dirname(css_file), ref))
+        if not file.startswith(".."):
+            files.add(file)
+    return files
+
+
+async def downloadReferencedStaticFiles(base: str, js_files: list[str], css_files: list[str], known_files: set[str]):
+    """Download the images the showcase js refers to by name, and the fonts and images its stylesheets point at, that the static lists do not have (those lists stay for files whose names are built at runtime)."""
+    files: set[str] = set()
+    for file in js_files:
+        js = readDownloadedText(file)
+        if js is not None:
+            files.update(f"images/{name}" for name in IMAGE_REFERENCE_RE.findall(js))
+    for file in css_files:
+        css = readDownloadedText(file)
+        if css is not None:
+            files |= cssReferencedFiles(file, css)
+    new_files = sorted(files - known_files)
+    if new_files:
+        await AsyncArrayDownload([AsyncDownloadItem("SHOWCASE_REFERENCED_STATIC", False, f"{base}{file}", file) for file in new_files])
+
+
+REACT_SRC_RESET = "(t.src=s.src)"
+
+
+def patchReactSrcReset(js_files: list[str]):
+    # hacky but in certain conditions react will try to reset the source on something after it loads to re-trigger the load event but this breaks jsnetproxy.  This allows the same triggering but uses the existing source if it exists. https://github.com/facebook/react/blob/37906d4dfbe80d71f312f7347bb9ddb930484d28/packages/react-dom-bindings/src/client/ReactFiberConfigDOM.js#L744. Right now this seems to only happens on embedded attachments.
+    # React used to come in its own vendors-react js file, it now lives in a numbered chunk so find it by its code.
+    patched = False
+    for file in js_files:
+        js = readDownloadedText(file)
+        if js is None or REACT_SRC_RESET not in js:
+            continue
+        with open(getModifiedName(localFileName(file)), "w", encoding="UTF-8") as f:
+            f.write(js.replace(REACT_SRC_RESET, '(t.src=""+(t.src??s.src))'))
+        patched = True
+    if not patched:
+        consoleLog(f"Warning: could not find react's {REACT_SRC_RESET} in any showcase js file to patch, embedded attachments may not load when served", logging.WARNING)
 
 async def downloadWebglVendors(base_page_text):
     regex = r"https://static.matterport.com/webgl-vendors/three/[a-z0-9\-_/.]*/three(?:\.[a-zA-Z0-9]+)?\.min\.js"
@@ -793,6 +955,35 @@ async def downloadMainAssets(pageid, accessurl):
     # now: getShowcaseSweeps then need to iterate the locatiosn and get the uuid data.model.locations[0].pano.sweepUuid  this would resolve many of the 404s we will get by just bruteforcing  each location has its only max res (2k 4k etc)
     await downloadSweeps(accessurl, sweepUUIDs)  # sweeps are generally the biggest thing minus a few modles that have massive 3d detail items
     os.chdir(THIS_MODEL_ROOT_DIR)
+    await downloadSkyboxTiles()
+
+
+@dataclass
+class SkyboxTiles:
+    """A skybox's tiles as the embedded model data describes them: tileUrlTemplate has <face> <x> <y> placeholders and its own access key, tileCount is the tiles per side."""
+
+    urlTemplate: str
+    tileCount: int
+    available: bool  # status "locked" skyboxes (generally 4k) may not be fetchable
+
+
+SKYBOX_TILES: list[SkyboxTiles] = []  # filled by AdvancedAssetDownload from the embedded model data
+
+
+async def downloadSkyboxTiles():
+    """Download the pano tiles of every skybox in the embedded model data, overlay layers included.
+
+    downloadSweeps only covers the main layer (assets/~/tiles/<sweep>/...). Models with an overlay layer (e.g. a furnished/defurnished view) also stream assets/overlay/<layer>/~/tiles/<sweep>/... for the sweeps in that layer, and the showcase waits on those tiles to move to such a sweep. Main layer tiles downloadSweeps already got are skipped as existing.
+    """
+    toDownload: list[AsyncDownloadItem] = []
+    for skybox in SKYBOX_TILES:
+        for face in range(6):
+            for x in range(skybox.tileCount):
+                for y in range(skybox.tileCount):
+                    url = skybox.urlTemplate.replace("<face>", f"{face}").replace("<x>", f"{x}").replace("<y>", f"{y}")
+                    toDownload.append(AsyncDownloadItem("MODEL_SKYBOX_TILES", skybox.available, url, urlparse(url).path[1:], key_type=AccessKeyType.LeaveKeyAlone))
+    if toDownload:
+        await AsyncArrayDownload(toDownload)
 
 
 # Patch showcase.js to fix expiration issue
@@ -1134,6 +1325,7 @@ async def AdvancedAssetDownload(base_page_text: str):
         # now: getsweeps graph data: data.model.locations
         resolutionDetectionWarning = ""
         do4K = len(base_node["locations"]) == 0  # by default only do 4k if we have no locations data to check
+        SKYBOX_TILES.clear()
         for location in base_node["locations"]:
             if "4k" in location["pano"]["resolutions"]:
                 do4K = True
@@ -1154,6 +1346,8 @@ async def AdvancedAssetDownload(base_page_text: str):
                         toDownload.append(AsyncDownloadItem("ADV_SKYBOX", False, skyboxUrlTemplate, urlparse(skyboxUrlTemplate).path[1:], key_type=AccessKeyType.LeaveKeyAlone))
                 except:
                     pass
+                if skybox.get("tileUrlTemplate") and skybox.get("tileCount") and (skybox["resolution"] != "4k" or do4K):
+                    SKYBOX_TILES.append(SkyboxTiles(skybox["tileUrlTemplate"], int(skybox["tileCount"]), skybox["status"] != "locked"))
         SWEEP_DO_4K = do4K
         if resolutionDetectionWarning:
             consoleDebugLog(resolutionDetectionWarning)
@@ -1267,6 +1461,11 @@ def getPageId(url):
     if not id.isalnum() or ((len(id) < 5 or len(id) > 15) and not MODEL_IS_DEFURNISHED):  # 25 can be used for defurnished models
         raise Exception(f"Likely invalid model id extracted: {id} from your input of: {url} you should pass the ID itself (ie EGxFGTFyC9N) or the url: form like: https://my.matterport.com/show/?m=EGxFGTFyC9N")
     return id
+
+
+class OurHTTPServer(ThreadingHTTPServer):
+    # The showcase loads dozens of js chunks at once. A server handling one request at a time with the default listen backlog of 5 makes the OS reset the connections that do not fit, and the showcase fails with ChunkLoadError.
+    request_queue_size = socket.SOMAXCONN
 
 
 class OurSimpleHTTPRequestHandler(SimpleHTTPRequestHandler):
@@ -1497,7 +1696,7 @@ def startServer(baseDir, pageId, browserLaunch, bindAddress, bindPort):
     logging.info(f"Server starting up {sys_info()}")
     SERVED_BASE_URL = url = f"http://{bindAddress}:{bindPort}"
     print("View in browser: " + url)
-    httpd = HTTPServer((bindAddress, bindPort), OurSimpleHTTPRequestHandler)
+    httpd = OurHTTPServer((bindAddress, bindPort), OurSimpleHTTPRequestHandler)
     if browserLaunch:
         print(f"Going to try and launch browser type: {browserLaunch}")
         import webbrowser

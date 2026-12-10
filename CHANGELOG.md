@@ -1,3 +1,8 @@
+# 2026-12-10
+- Support for showcase 26.x (seen on 26.12.2): js chunk filenames no longer carry a hash and the runtime no longer lists every chunk, so chunks are now found by following the chunk references in the downloaded js. React moved out of `vendors-react` into a numbered chunk; its patch is now applied to whichever chunk contains it. Images the js names and fonts/images the stylesheets point at are downloaded too, and the tab icon comes from the page's own link.
+- Pano tiles of overlay layers (e.g. a furnished/defurnished view) are downloaded from each skybox's own tile template. Without them the showcase moved once and then spun forever when walking to a sweep in the overlay layer.
+- The local server handles requests concurrently. The showcase loads dozens of chunks at once and the single threaded server's connections were being reset, failing the load with ChunkLoadError / "model not available".
+
 # 2025-03-25
 - Added `run.py` and recommend as the default entrypoint.  It should do better to make sure everyone has the proper requirements and python version installed.
 
